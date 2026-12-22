@@ -45,6 +45,7 @@ pub mod plugin_page;
 pub mod rate_limit;
 pub mod sensitive_action;
 mod session_handler;
+mod session_idle;
 mod sso_audit;
 mod sso_link_handler;
 mod sso_mfa_enrollment;

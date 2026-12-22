@@ -116,6 +116,9 @@ export function SessionsCard() {
                     {sessionIssued(session)} · expires{' '}
                     {new Date(session.expires_at).toLocaleString()}
                   </div>
+                  <div className="text-muted-foreground">
+                    Last used {new Date(session.last_seen_at).toLocaleString()}
+                  </div>
                 </div>
                 {session.current ? null : (
                   <Button

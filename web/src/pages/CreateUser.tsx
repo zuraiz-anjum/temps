@@ -41,6 +41,7 @@ import {
 } from '@/components/ui/tooltip'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import {
   PASSWORD_REQUIREMENTS,
   generateCompliantPassword,
@@ -183,9 +184,14 @@ export function CreateUser() {
     },
   })
 
+  const { handleSensitiveActionError, verificationDialog } =
+    useSensitiveActionVerification()
   const createUser = useMutation({
     ...createUserMutation(),
     meta: { errorTitle: 'Failed to create user' },
+    onError: (error, variables) => {
+      handleSensitiveActionError(error, () => createUser.mutate(variables))
+    },
     onSuccess: async (createdUser) => {
       const teamAssignment = pendingTeamAssignment.current
       if (teamAssignment) {
@@ -263,6 +269,8 @@ export function CreateUser() {
 
   return (
     <div className="space-y-6">
+      {/* Outside the form: the dialog submits a form of its own. */}
+      {verificationDialog}
       <div className="space-y-1">
         <Button type="button" variant="ghost" size="sm" asChild>
           <Link to="/settings/users">

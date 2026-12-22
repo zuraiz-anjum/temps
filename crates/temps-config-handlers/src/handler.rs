@@ -705,6 +705,15 @@ pub struct AppSettingsResponse {
     /// default 168). Applies to sessions issued after a change.
     pub session_lifetime_hours: u32,
 
+    /// Minutes a console session may go unused before it ends (5 to 10080),
+    /// or null for no limit. Applies to existing sessions at once.
+    pub session_idle_minutes: Option<u32>,
+
+    /// When enabled, sensitive actions need a second factor from everybody:
+    /// a user without one sets it up first, and API keys and CLI tokens
+    /// cannot do the ones that hand out access.
+    pub require_mfa_for_sensitive_actions: bool,
+
     /// On-demand (lazy) HTTP-01 TLS issuance (ADR-018). No sensitive content,
     /// passed through as-is so operators can see whether on-demand
     /// certificates are enabled and for which zone.
@@ -1415,6 +1424,8 @@ impl From<AppSettings> for AppSettingsResponse {
             require_mfa_for_admins: settings.require_mfa_for_admins,
             require_mfa_for_all_users: settings.require_mfa_for_all_users,
             session_lifetime_hours: settings.session_lifetime_hours,
+            session_idle_minutes: settings.session_idle_minutes,
+            require_mfa_for_sensitive_actions: settings.require_mfa_for_sensitive_actions,
             on_demand_tls: settings.on_demand_tls,
             cluster_dns: settings.cluster_dns,
             build_limits: settings.build_limits,
@@ -3931,6 +3942,7 @@ fn take_expected_revision(body: &mut serde_json::Value) -> Result<Option<String>
         (status = 401, description = "Unauthorized"),
         (status = 400, description = "Bad request - invalid settings"),
         (status = 409, description = "`expected_revision` is stale (the settings changed since they were read), or the public ingress hostname is in use; nothing was saved"),
+        (status = 428, description = "Loosening a sign-in rule needs the second factor on this installation; nothing was saved"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -4047,6 +4059,23 @@ async fn update_settings(
             .value("field", "session_lifetime_hours")
             .build()
     })?;
+    settings.validate_session_idle().map_err(|message| {
+        ErrorBuilder::new(StatusCode::BAD_REQUEST)
+            .title("Invalid Settings Payload")
+            .detail(format!("{message}. Nothing was saved."))
+            .value("field", "session_idle_minutes")
+            .build()
+    })?;
+    // Otherwise a stolen session or key could switch the rules off instead of
+    // meeting them.
+    if stored_settings.sign_in_rules_relaxed_by(&settings) {
+        temps_auth::require_sensitive_action(
+            app_state.sensitive_action_authorizer.as_ref(),
+            &auth,
+            temps_core::SensitiveAction::RelaxSignInRules,
+        )
+        .await?;
+    }
 
     refuse_mfa_rule_by_someone_without_mfa(&auth, &stored_settings, &settings)?;
 
@@ -8694,9 +8723,10 @@ mod tests {
                 .method("PUT")
                 .uri("/settings")
                 .header(header::CONTENT_TYPE, "application/json")
-                .extension(temps_auth::AuthContext::new_session(
+                .extension(temps_auth::AuthContext::new_persisted_session(
                     rotation_test_user(mfa_enabled),
                     temps_auth::Role::Admin,
+                    11,
                 ))
                 .extension(RequestMetadata {
                     ip_address: "127.0.0.1".to_string(),
@@ -8756,6 +8786,116 @@ mod tests {
         let (status, saved) = save(false, off).await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         assert!(!required().await);
+    }
+
+    /// Asks for the second factor before every action.
+    struct AskBeforeSensitiveActions;
+
+    #[temps_core::async_trait::async_trait]
+    impl temps_core::SensitiveActionAuthorizer for AskBeforeSensitiveActions {
+        async fn authorize(
+            &self,
+            action: &temps_core::SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<
+            temps_core::SensitiveActionDecision,
+            temps_core::SensitiveActionAuthorizationError,
+        > {
+            assert_eq!(*action, temps_core::SensitiveAction::RelaxSignInRules);
+            Ok(temps_core::SensitiveActionDecision::RequireVerification {
+                mfa_setup_required: false,
+            })
+        }
+    }
+
+    /// Tightening a sign-in rule is saved at once; loosening it asks for the
+    /// second factor first and saves nothing until then. An idle limit out of
+    /// range is refused.
+    #[tokio::test]
+    async fn loosening_a_sign_in_rule_asks_for_the_second_factor() {
+        use tower::ServiceExt;
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping sign-in rule settings test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let mut state = Arc::into_inner(settings_test_state(
+            test_db.connection_arc(),
+            Arc::new(NoopAuditLogger),
+        ))
+        .expect("the only handle");
+        state.sensitive_action_authorizer = Arc::new(AskBeforeSensitiveActions);
+        let state = Arc::new(state);
+        let save = |body: serde_json::Value| {
+            let state = state.clone();
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(temps_auth::AuthContext::new_persisted_session(
+                    rotation_test_user(true),
+                    temps_auth::Role::Admin,
+                    11,
+                ))
+                .extension(RequestMetadata {
+                    ip_address: "127.0.0.1".to_string(),
+                    user_agent: "test".to_string(),
+                    headers: Default::default(),
+                    visitor_id_cookie: None,
+                    session_id_cookie: None,
+                    base_url: "http://localhost".to_string(),
+                    scheme: "http".to_string(),
+                    host: "localhost".to_string(),
+                    is_secure: false,
+                })
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            async move {
+                let response = configure_routes()
+                    .with_state(state)
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, body)
+            }
+        };
+        let stored = || async { state.config_service.get_settings_uncached().await.unwrap() };
+
+        let (status, body) = save(serde_json::json!({
+            "session_idle_minutes": 30,
+            "require_mfa_for_sensitive_actions": true,
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(stored().await.session_idle_minutes, Some(30));
+
+        for loosened in [
+            serde_json::json!({ "session_idle_minutes": null }),
+            serde_json::json!({ "session_idle_minutes": 60 }),
+            serde_json::json!({ "require_mfa_for_sensitive_actions": false }),
+        ] {
+            let (status, body) = save(loosened.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::PRECONDITION_REQUIRED,
+                "{loosened}: {body}"
+            );
+            assert_eq!(body["action"], "relax_sign_in_rules", "{body}");
+        }
+        let unchanged = stored().await;
+        assert_eq!(unchanged.session_idle_minutes, Some(30));
+        assert!(unchanged.require_mfa_for_sensitive_actions);
+
+        let (status, body) = save(serde_json::json!({ "session_idle_minutes": 4 })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["field"], "session_idle_minutes", "{body}");
     }
 
     #[tokio::test]

@@ -83,6 +83,18 @@ pub const STEP_UP_TTL_MINUTES: i64 = 5;
 /// unenrolled principals can act) is a reasonable follow-up now that the
 /// premise has changed.
 ///
+/// # Requiring a second factor (`require_mfa_for_sensitive_actions`)
+///
+/// Off by default. While it is on:
+///
+/// - a user without a second factor is asked to set one up instead of being
+///   let through;
+/// - a credential that cannot be asked (API key, CLI token, deployment token)
+///   may not do what hands out access or decides who gets it
+///   ([`SensitiveAction::grants_access`]), so a stolen key cannot mint another
+///   one. It keeps everything else its permissions allow, and an API key may
+///   still rotate itself.
+///
 /// # Operators who want the stricter posture
 ///
 /// `AppSettings::require_mfa_for_admins` covers both sign-in paths: a
@@ -100,6 +112,39 @@ pub struct DefaultSensitiveActionAuthorizer {
 impl DefaultSensitiveActionAuthorizer {
     pub fn new(db: Arc<sea_orm::DatabaseConnection>) -> Self {
         Self { db }
+    }
+
+    /// Whether the installation requires a second factor for sensitive
+    /// actions (`require_mfa_for_sensitive_actions`). A failed read fails the
+    /// action rather than skipping the rule.
+    async fn second_factor_required(
+        &self,
+        action: &SensitiveAction,
+    ) -> Result<bool, SensitiveActionAuthorizationError> {
+        crate::auth_service::get_settings_on(self.db.as_ref())
+            .await
+            .map(|settings| settings.require_mfa_for_sensitive_actions)
+            .map_err(|error| SensitiveActionAuthorizationError {
+                action: action.as_str(),
+                reason: format!("failed to read require_mfa_for_sensitive_actions: {error}"),
+            })
+    }
+
+    /// Refuse a credential nobody can ask for a second factor, where one is
+    /// required and the action hands out access.
+    async fn refuse_without_a_person(
+        &self,
+        action: &SensitiveAction,
+        credential: &str,
+    ) -> Result<Option<SensitiveActionDecision>, SensitiveActionAuthorizationError> {
+        if !action.grants_access() || !self.second_factor_required(action).await? {
+            return Ok(None);
+        }
+        Ok(Some(SensitiveActionDecision::Deny {
+            reason: format!(
+                "require_mfa_for_sensitive_actions is on and {credential} has no second factor to ask for"
+            ),
+        }))
     }
 }
 
@@ -127,7 +172,22 @@ impl SensitiveActionAuthorizer for DefaultSensitiveActionAuthorizer {
             // outright): interactive step-up doesn't compose with scripted /
             // CI usage, so gating a destructive action here would silently
             // break existing automation rather than add friction to it.
+            //
+            // The exception is `require_mfa_for_sensitive_actions`, see the
+            // type-level docs.
             SensitiveActionPrincipal::ApiKey { user_id, key_id } => {
+                let rotates_itself = matches!(
+                    action,
+                    SensitiveAction::RotateApiKey { api_key_id } if api_key_id == key_id
+                );
+                if !rotates_itself {
+                    if let Some(refusal) = self
+                        .refuse_without_a_person(action, &format!("API key {key_id}"))
+                        .await?
+                    {
+                        return Ok(refusal);
+                    }
+                }
                 tracing::info!(
                     user_id = *user_id,
                     key_id = *key_id,
@@ -138,6 +198,9 @@ impl SensitiveActionAuthorizer for DefaultSensitiveActionAuthorizer {
                 return Ok(SensitiveActionDecision::Allow);
             }
             SensitiveActionPrincipal::CliToken { user_id } => {
+                if let Some(refusal) = self.refuse_without_a_person(action, "a CLI token").await? {
+                    return Ok(refusal);
+                }
                 tracing::info!(
                     user_id = *user_id,
                     action = action.as_str(),
@@ -147,6 +210,12 @@ impl SensitiveActionAuthorizer for DefaultSensitiveActionAuthorizer {
                 return Ok(SensitiveActionDecision::Allow);
             }
             SensitiveActionPrincipal::DeploymentToken { token_id } => {
+                if let Some(refusal) = self
+                    .refuse_without_a_person(action, &format!("deployment token {token_id}"))
+                    .await?
+                {
+                    return Ok(refusal);
+                }
                 tracing::info!(
                     token_id = *token_id,
                     action = action.as_str(),
@@ -166,12 +235,21 @@ impl SensitiveActionAuthorizer for DefaultSensitiveActionAuthorizer {
         // actually satisfied, and the difference is exactly what an incident
         // responder needs.
         if !mfa_enabled {
+            if self.second_factor_required(action).await? {
+                return Ok(SensitiveActionDecision::RequireVerification {
+                    mfa_setup_required: true,
+                });
+            }
             tracing::info!(
                 user_id = *user_id,
                 action = action.as_str(),
                 step_up = "skipped_no_mfa",
                 "Sensitive action allowed without step-up: user has no MFA enrolled"
             );
+            return Ok(SensitiveActionDecision::Allow);
+        }
+
+        if action.asks_only_when_required() && !self.second_factor_required(action).await? {
             return Ok(SensitiveActionDecision::Allow);
         }
 
@@ -399,7 +477,7 @@ pub async fn require_sensitive_action(
             );
             Err(temps_core::error_builder::forbidden()
                 .title("Sensitive Action Denied")
-                .detail("This authentication method cannot perform the requested sensitive action")
+                .detail("This authentication method cannot perform the requested sensitive action. Sign in to the console and do it there.")
                 .value("error_code", "SENSITIVE_ACTION_DENIED")
                 .value("action", action_name)
                 .build())
@@ -443,6 +521,27 @@ mod tests {
         DefaultSensitiveActionAuthorizer::new(Arc::new(db))
     }
 
+    /// An authorizer that reads `settings` for each of `actions` calls.
+    fn authorizer_with_settings(
+        settings: serde_json::Value,
+        actions: usize,
+    ) -> DefaultSensitiveActionAuthorizer {
+        let row = temps_entities::settings::Model {
+            id: 1,
+            data: settings,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![row]; actions])
+            .into_connection();
+        DefaultSensitiveActionAuthorizer::new(Arc::new(db))
+    }
+
+    fn required() -> serde_json::Value {
+        serde_json::json!({ "require_mfa_for_sensitive_actions": true })
+    }
+
     fn browser_principal(mfa_enabled: bool) -> SensitiveActionPrincipal {
         SensitiveActionPrincipal::UserSession {
             user_id: 7,
@@ -464,6 +563,7 @@ mod tests {
             mfa_pending_origin: None,
             mfa_failed_attempts: 0,
             created_at: None,
+            last_seen_at: Utc::now(),
         }
     }
 
@@ -580,7 +680,7 @@ mod tests {
         // user who never enrolled is a dead end, not a check — and it made the
         // first admin of a fresh self-hosted instance unable to create an API
         // key or complete a CLI device login at all.
-        let authorizer = authorizer_with_sessions(vec![session(None)]);
+        let authorizer = authorizer_with_settings(serde_json::json!({}), 1);
         let decision = authorizer
             .authorize(&SensitiveAction::CreateApiKey, &browser_principal(false))
             .await
@@ -592,7 +692,7 @@ mod tests {
     async fn unenrolled_session_is_allowed_for_every_action_kind() {
         // The policy is per-principal, not per-action: nothing should
         // reintroduce the dead end for one action but not another.
-        let authorizer = authorizer_with_sessions(vec![session(None)]);
+        let authorizer = authorizer_with_settings(serde_json::json!({}), 2);
         for action in [
             SensitiveAction::CreateApiKey,
             SensitiveAction::DeleteEnvironment {
@@ -663,6 +763,129 @@ mod tests {
                 principal
             );
         }
+    }
+
+    /// With the rule on, a user without a second factor sets one up first.
+    #[tokio::test]
+    async fn the_rule_sends_an_unenrolled_session_to_set_up_a_second_factor() {
+        let authorizer = authorizer_with_settings(required(), 2);
+        for action in [
+            SensitiveAction::CreateApiKey,
+            SensitiveAction::DeleteEnvironment {
+                project_id: 3,
+                environment_id: 7,
+            },
+        ] {
+            assert_eq!(
+                authorizer
+                    .authorize(&action, &browser_principal(false))
+                    .await
+                    .unwrap(),
+                SensitiveActionDecision::RequireVerification {
+                    mfa_setup_required: true
+                },
+                "{}",
+                action.as_str()
+            );
+        }
+    }
+
+    /// With the rule on, a credential nobody can ask for a code cannot hand
+    /// out access, and keeps everything else.
+    #[tokio::test]
+    async fn the_rule_stops_a_key_from_handing_out_access_only() {
+        let key = SensitiveActionPrincipal::ApiKey {
+            user_id: 7,
+            key_id: 9,
+        };
+        let refused = [
+            (SensitiveAction::CreateApiKey, key.clone()),
+            (
+                SensitiveAction::RotateApiKey { api_key_id: 10 },
+                key.clone(),
+            ),
+            (SensitiveAction::CreateUser, key.clone()),
+            (SensitiveAction::RelaxSignInRules, key.clone()),
+            (
+                SensitiveAction::CreateApiKey,
+                SensitiveActionPrincipal::CliToken { user_id: 7 },
+            ),
+            (
+                SensitiveAction::AssignRole { user_id: 8 },
+                SensitiveActionPrincipal::DeploymentToken { token_id: 4 },
+            ),
+        ];
+        let authorizer = authorizer_with_settings(required(), refused.len());
+        for (action, principal) in refused {
+            let decision = authorizer.authorize(&action, &principal).await.unwrap();
+            assert!(
+                matches!(decision, SensitiveActionDecision::Deny { .. }),
+                "{} by {principal:?}: {decision:?}",
+                action.as_str()
+            );
+        }
+        // Neither reads the settings: rotating itself, and an action that
+        // hands out nothing.
+        let authorizer = authorizer_with_settings(required(), 0);
+        for action in [
+            SensitiveAction::RotateApiKey { api_key_id: 9 },
+            SensitiveAction::DeleteEnvironment {
+                project_id: 3,
+                environment_id: 4,
+            },
+        ] {
+            assert_eq!(
+                authorizer.authorize(&action, &key).await.unwrap(),
+                SensitiveActionDecision::Allow,
+                "{}",
+                action.as_str()
+            );
+        }
+    }
+
+    /// Off, which is the default, keys keep creating keys.
+    #[tokio::test]
+    async fn without_the_rule_a_key_still_creates_keys() {
+        let authorizer = authorizer_with_settings(serde_json::json!({}), 1);
+        assert_eq!(
+            authorizer
+                .authorize(
+                    &SensitiveAction::CreateApiKey,
+                    &SensitiveActionPrincipal::ApiKey {
+                        user_id: 7,
+                        key_id: 9,
+                    },
+                )
+                .await
+                .unwrap(),
+            SensitiveActionDecision::Allow
+        );
+    }
+
+    /// The actions this rule added ask nobody anything while it is off.
+    #[tokio::test]
+    async fn creating_a_user_asks_only_while_the_rule_is_on() {
+        let authorizer = authorizer_with_settings(serde_json::json!({}), 1);
+        assert_eq!(
+            authorizer
+                .authorize(&SensitiveAction::CreateUser, &browser_principal(true))
+                .await
+                .unwrap(),
+            SensitiveActionDecision::Allow
+        );
+    }
+
+    /// The rule fails closed: no answer about it is not "off".
+    #[tokio::test]
+    async fn an_unreadable_rule_fails_the_action() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
+            .into_connection();
+        let error = DefaultSensitiveActionAuthorizer::new(Arc::new(db))
+            .authorize(&SensitiveAction::CreateApiKey, &browser_principal(false))
+            .await
+            .expect_err("an unreadable rule must not read as off");
+        assert_eq!(error.action, "create_api_key");
     }
 
     #[tokio::test]

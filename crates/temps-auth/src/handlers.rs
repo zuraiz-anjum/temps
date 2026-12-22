@@ -2185,6 +2185,7 @@ async fn assign_role(
     responses(
         (status = 201, description = "User created successfully", body = RouteUserWithRoles),
         (status = 400, description = "Invalid input"),
+        (status = 428, description = "This installation asks for the second factor before creating a user"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -2221,6 +2222,13 @@ async fn create_user(
     // Reject the entire request if any role is unknown. Silently discarding a
     // role can create a different account than the administrator approved.
     let roles = parse_user_roles(&create_req.roles)?;
+
+    crate::require_sensitive_action(
+        app_state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        temps_core::SensitiveAction::CreateUser,
+    )
+    .await?;
 
     let user = app_state
         .user_service

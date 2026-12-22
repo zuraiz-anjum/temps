@@ -193,9 +193,79 @@ pub enum SensitiveAction {
     AllowContainerCapabilities {
         project_id: i32,
     },
+    /// Create a user, with whatever roles the request names.
+    CreateUser,
+    /// Loosen a rule for signing in: stop requiring a second factor, or let
+    /// a console session last longer.
+    RelaxSignInRules,
 }
 
 impl SensitiveAction {
+    /// Whether the action hands out access, or decides who gets it: a stolen
+    /// credential could use it to keep or widen its access. An installation
+    /// that requires a second factor for sensitive actions does not let a
+    /// credential without one (an API key) do these.
+    pub fn grants_access(&self) -> bool {
+        match self {
+            Self::CreateApiKey
+            | Self::RotateApiKey { .. }
+            | Self::CreateUser
+            | Self::AssignRole { .. }
+            | Self::ResetUserPassword { .. }
+            | Self::ResetUserMfa { .. }
+            | Self::ResetUserSsoLink { .. }
+            | Self::AllowOwnSsoLink
+            | Self::UpdateAccountEmail
+            | Self::CreateOidcProvider
+            | Self::UpdateOidcProvider { .. }
+            | Self::CreateOidcRoleMapping { .. }
+            | Self::DeleteOidcRoleMapping { .. }
+            | Self::InstallExternalPlugin { .. }
+            | Self::ChangeExternalPluginGrants { .. }
+            | Self::RelaxSignInRules => true,
+            Self::UninstallExternalPlugin { .. }
+            | Self::DeleteEnvironment { .. }
+            | Self::DrainNode { .. }
+            | Self::RemoveNode { .. }
+            | Self::EnableWireguardMesh
+            | Self::DisableWireguardMesh
+            | Self::CreateNodePairing
+            | Self::AddNodeOverSsh
+            | Self::SetWireguardMeshHub
+            | Self::ChangeClusterComputePool
+            | Self::ChangeClusterNetworkId
+            | Self::EvictNodeSandboxes { .. }
+            | Self::RotateClusterCa
+            | Self::RestoreExternalService { .. }
+            | Self::ReplaceServiceDatabase { .. }
+            | Self::DeleteBackup { .. }
+            | Self::RollbackPgUpgrade { .. }
+            | Self::DeleteTeam { .. }
+            | Self::DeleteDomain { .. }
+            | Self::DeleteGitProvider { .. }
+            | Self::ReauthorizeGitConnection
+            | Self::DeleteGitConnection { .. }
+            | Self::RotateDeploymentToken { .. }
+            | Self::DeleteDeploymentToken { .. }
+            | Self::RetentionRetroactiveApply { .. }
+            | Self::ClaimDockerSocketSlug { .. }
+            | Self::ReleaseDockerSocketSlug { .. }
+            | Self::ChangeDockerSocketHealth { .. }
+            | Self::ChangeAddressAudience { .. }
+            | Self::DeleteTailscaleService { .. }
+            | Self::ChangeTailnetPrincipals { .. }
+            | Self::PublishEnvironmentHosts { .. }
+            | Self::AllowContainerCapabilities { .. } => false,
+        }
+    }
+
+    /// Whether the action asks for a second factor only where the
+    /// installation requires one for sensitive actions. The others always
+    /// ask a user who has one.
+    pub fn asks_only_when_required(&self) -> bool {
+        matches!(self, Self::CreateUser | Self::RelaxSignInRules)
+    }
+
     /// Stable identifier suitable for API responses, policy matching, and
     /// audit records.
     pub fn as_str(&self) -> &'static str {
@@ -247,6 +317,8 @@ impl SensitiveAction {
             Self::ChangeTailnetPrincipals { .. } => "change_tailnet_principals",
             Self::PublishEnvironmentHosts { .. } => "publish_environment_hosts",
             Self::AllowContainerCapabilities { .. } => "allow_container_capabilities",
+            Self::CreateUser => "create_user",
+            Self::RelaxSignInRules => "relax_sign_in_rules",
         }
     }
 }

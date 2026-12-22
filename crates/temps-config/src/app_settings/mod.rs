@@ -372,6 +372,23 @@ pub struct AppSettings {
     #[serde(default = "default_session_lifetime_hours")]
     pub session_lifetime_hours: u32,
 
+    /// End a console session nobody used for this many minutes. `None` (the
+    /// default) ends sessions only after `session_lifetime_hours`. Applies to
+    /// existing sessions at once. What an open page loads by itself does not
+    /// count as use. Values outside
+    /// [`SESSION_IDLE_MINUTES_MIN`]..=[`SESSION_IDLE_MINUTES_MAX`] are refused
+    /// by the settings API and clamped on read.
+    #[serde(default)]
+    pub session_idle_minutes: Option<u32>,
+
+    /// When `true`, sensitive actions (creating an API key, giving a role,
+    /// deleting an environment, ...) need a second factor from everybody: a
+    /// user without one sets it up first, and an API key or CLI token cannot
+    /// do the ones that hand out access. When `false` (the default), only
+    /// users who have a second factor are asked for it.
+    #[serde(default)]
+    pub require_mfa_for_sensitive_actions: bool,
+
     /// Share verified external-plugin installation counts with the official
     /// registry. Defaults to off; each plugin receives an unlinkable ID.
     #[serde(default)]
@@ -2618,6 +2635,12 @@ pub const SESSION_LIFETIME_HOURS_MIN: u32 = 1;
 /// Longest configurable console session: 90 days.
 pub const SESSION_LIFETIME_HOURS_MAX: u32 = 90 * 24;
 
+/// Shortest configurable idle limit for a console session. A session's last
+/// use is recorded to the minute, so a shorter one could end a session in use.
+pub const SESSION_IDLE_MINUTES_MIN: u32 = 5;
+/// Longest configurable idle limit: 7 days.
+pub const SESSION_IDLE_MINUTES_MAX: u32 = 7 * 24 * 60;
+
 fn default_session_lifetime_hours() -> u32 {
     DEFAULT_SESSION_LIFETIME_HOURS
 }
@@ -2644,6 +2667,40 @@ impl AppSettings {
                 self.session_lifetime_hours
             ))
         }
+    }
+
+    /// Refuse an idle limit outside its allowed range, naming it.
+    pub fn validate_session_idle(&self) -> Result<(), String> {
+        match self.session_idle_minutes {
+            Some(minutes)
+                if !(SESSION_IDLE_MINUTES_MIN..=SESSION_IDLE_MINUTES_MAX).contains(&minutes) =>
+            {
+                Err(format!(
+                    "session_idle_minutes must be between {SESSION_IDLE_MINUTES_MIN} and \
+                     {SESSION_IDLE_MINUTES_MAX}, or null for no limit; got {minutes}"
+                ))
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    /// Whether `next` makes signing in, or staying signed in, easier than
+    /// these settings do: a second factor is no longer required somewhere, or
+    /// a console session may last longer.
+    pub fn sign_in_rules_relaxed_by(&self, next: &Self) -> bool {
+        let turned_off = |before: bool, after: bool| before && !after;
+        let idle = |settings: &Self| settings.session_idle_minutes.unwrap_or(u32::MAX);
+        turned_off(self.require_mfa_for_admins, next.require_mfa_for_admins)
+            || turned_off(
+                self.require_mfa_for_all_users,
+                next.require_mfa_for_all_users,
+            )
+            || turned_off(
+                self.require_mfa_for_sensitive_actions,
+                next.require_mfa_for_sensitive_actions,
+            )
+            || next.effective_session_lifetime_hours() > self.effective_session_lifetime_hours()
+            || idle(next) > idle(self)
     }
 }
 
@@ -2716,6 +2773,8 @@ impl Default for AppSettings {
             require_mfa_for_admins: false,
             require_mfa_for_all_users: false,
             session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
+            session_idle_minutes: None,
+            require_mfa_for_sensitive_actions: false,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
             self_update: None,
@@ -3010,9 +3069,22 @@ impl AppSettings {
             };
             let require_mfa_for_admins = mfa_rule("require_mfa_for_admins");
             let require_mfa_for_all_users = mfa_rule("require_mfa_for_all_users");
+            let require_mfa_for_sensitive_actions = mfa_rule("require_mfa_for_sensitive_actions");
+            // An idle limit that is itself unreadable is the shortest one.
+            let session_idle_minutes = match value.get("session_idle_minutes") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(minutes) => Some(
+                    minutes
+                        .as_u64()
+                        .and_then(|minutes| u32::try_from(minutes).ok())
+                        .unwrap_or(SESSION_IDLE_MINUTES_MIN),
+                ),
+            };
             Self {
                 anonymous_telemetry_enabled,
                 session_lifetime_hours,
+                session_idle_minutes,
+                require_mfa_for_sensitive_actions,
                 require_mfa_for_admins,
                 require_mfa_for_all_users,
                 expose_platform_identity,
