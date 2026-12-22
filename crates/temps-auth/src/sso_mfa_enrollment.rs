@@ -153,6 +153,9 @@ pub(crate) async fn start_enrolment(
         .map_err(|source| match source {
             // Revoked or expired while the second factor was prepared.
             UserServiceError::SsoChallengeEnded { .. } => SsoMfaEnrollmentError::ChallengeMissing,
+            UserServiceError::PasswordMfaSetupForbidden { user_id } => {
+                SsoMfaEnrollmentError::NotSsoChallenge { user_id }
+            }
             source => SsoMfaEnrollmentError::Setup {
                 user_id: user.id,
                 source,
@@ -985,6 +988,83 @@ mod tests {
             .password_sign_in_blocked(member.id)
             .await
             .unwrap());
+    }
+
+    /// The rule for administrators can be turned on while one of them is
+    /// setting up a factor with a password. Neither step may finish then: not
+    /// writing the new secret, nor confirming it. Single sign-on still may.
+    #[tokio::test]
+    async fn the_administrator_rule_stops_a_password_enrolment_already_under_way() {
+        let everybody = serde_json::json!({ "require_mfa_for_all_users": true });
+        let both = serde_json::json!({
+            "require_mfa_for_all_users": true,
+            "require_mfa_for_admins": true,
+        });
+        let Some(fx) = fixture_with(everybody.clone()).await else {
+            return;
+        };
+        let password_token = |user_id| {
+            fx.state
+                .auth_service
+                .create_mfa_session(user_id, "password")
+        };
+
+        // Turned on after eligibility was checked, before the secret is written.
+        let admin = fx.person(RoleType::Admin).await;
+        let token = password_token(admin.id).await.unwrap();
+        fx.set_settings(both.clone()).await;
+        let setup = fx
+            .state
+            .user_service
+            .setup_mfa_at_sso_sign_in(admin.id, &token)
+            .await;
+        assert!(
+            matches!(setup, Err(UserServiceError::PasswordMfaSetupForbidden { user_id }) if user_id == admin.id),
+            "{setup:?}"
+        );
+        assert!(fx.reload(admin.id).await.mfa_secret.is_none());
+
+        // Turned on after the secret was handed out, before it is confirmed.
+        fx.set_settings(everybody).await;
+        let member = fx.person(RoleType::User).await;
+        for (user, origin, confirmed) in [
+            (&admin, "password", false),
+            (&admin, fx.sso_origin.as_str(), true),
+            (&member, "password", true),
+        ] {
+            let challenge = fx.challenge(user.id, origin).await;
+            let (status, setup) = send(
+                &fx.app,
+                "POST",
+                "/auth/mfa-enrollment",
+                Some(("cookie", &challenge)),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{setup}");
+            fx.set_settings(both.clone()).await;
+            let (status, body) = send(
+                &fx.app,
+                "POST",
+                "/auth/verify-mfa",
+                Some(("cookie", &challenge)),
+                Some(serde_json::json!({
+                    "code": totp_now(setup["secret_key"].as_str().expect("a secret"))
+                })),
+            )
+            .await;
+            assert_eq!(status.is_success(), confirmed, "{origin} {status}: {body}");
+            assert_eq!(fx.reload(user.id).await.mfa_enabled, confirmed, "{origin}");
+            let sessions = temps_entities::sessions::Entity::find()
+                .filter(temps_entities::sessions::Column::UserId.eq(user.id))
+                .filter(temps_entities::sessions::Column::MfaPending.eq(false))
+                .all(fx.db.as_ref())
+                .await
+                .unwrap();
+            assert_eq!(!sessions.is_empty(), confirmed, "{origin}");
+            fx.set_settings(serde_json::json!({ "require_mfa_for_all_users": true }))
+                .await;
+        }
     }
 
     /// Single sign-on follows the same rule for people who are not admins.
