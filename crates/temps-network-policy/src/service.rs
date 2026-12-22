@@ -749,7 +749,7 @@ impl NetworkPolicyService {
             .map_err(NetworkPolicyError::db("begin allowing destinations"))?;
         // Every rule write updates this row (its revision trigger), so
         // holding it makes the check below and the inserts one step.
-        network_policy_state::Entity::find_by_id(0)
+        network_policy_state::Entity::find_by_id(0_i16)
             .lock_exclusive()
             .one(&tx)
             .await
