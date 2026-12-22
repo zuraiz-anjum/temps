@@ -129,6 +129,10 @@ pub enum SensitiveAction {
     DeleteGitConnection {
         connection_id: i32,
     },
+    /// Create a token that calls the API for a project.
+    CreateDeploymentToken {
+        project_id: i32,
+    },
     RotateDeploymentToken {
         project_id: i32,
         token_id: i32,
@@ -198,6 +202,8 @@ pub enum SensitiveAction {
     /// Loosen a rule for signing in: stop requiring a second factor, or let
     /// a console session last longer.
     RelaxSignInRules,
+    /// Change which addresses and hostnames may reach the console.
+    ChangeConsoleAccess,
 }
 
 impl SensitiveAction {
@@ -222,6 +228,9 @@ impl SensitiveAction {
             | Self::DeleteOidcRoleMapping { .. }
             | Self::InstallExternalPlugin { .. }
             | Self::ChangeExternalPluginGrants { .. }
+            | Self::CreateDeploymentToken { .. }
+            | Self::RotateDeploymentToken { .. }
+            | Self::ChangeConsoleAccess
             | Self::RelaxSignInRules => true,
             Self::UninstallExternalPlugin { .. }
             | Self::DeleteEnvironment { .. }
@@ -245,7 +254,6 @@ impl SensitiveAction {
             | Self::DeleteGitProvider { .. }
             | Self::ReauthorizeGitConnection
             | Self::DeleteGitConnection { .. }
-            | Self::RotateDeploymentToken { .. }
             | Self::DeleteDeploymentToken { .. }
             | Self::RetentionRetroactiveApply { .. }
             | Self::ClaimDockerSocketSlug { .. }
@@ -263,7 +271,13 @@ impl SensitiveAction {
     /// installation requires one for sensitive actions. The others always
     /// ask a user who has one.
     pub fn asks_only_when_required(&self) -> bool {
-        matches!(self, Self::CreateUser | Self::RelaxSignInRules)
+        matches!(
+            self,
+            Self::CreateUser
+                | Self::RelaxSignInRules
+                | Self::CreateDeploymentToken { .. }
+                | Self::ChangeConsoleAccess
+        )
     }
 
     /// Stable identifier suitable for API responses, policy matching, and
@@ -319,6 +333,8 @@ impl SensitiveAction {
             Self::AllowContainerCapabilities { .. } => "allow_container_capabilities",
             Self::CreateUser => "create_user",
             Self::RelaxSignInRules => "relax_sign_in_rules",
+            Self::CreateDeploymentToken { .. } => "create_deployment_token",
+            Self::ChangeConsoleAccess => "change_console_access",
         }
     }
 }

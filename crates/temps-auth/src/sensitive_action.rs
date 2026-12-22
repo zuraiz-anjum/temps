@@ -806,6 +806,18 @@ mod tests {
             ),
             (SensitiveAction::CreateUser, key.clone()),
             (SensitiveAction::RelaxSignInRules, key.clone()),
+            (SensitiveAction::ChangeConsoleAccess, key.clone()),
+            (
+                SensitiveAction::CreateDeploymentToken { project_id: 3 },
+                key.clone(),
+            ),
+            (
+                SensitiveAction::RotateDeploymentToken {
+                    project_id: 3,
+                    token_id: 5,
+                },
+                key.clone(),
+            ),
             (
                 SensitiveAction::CreateApiKey,
                 SensitiveActionPrincipal::CliToken { user_id: 7 },
@@ -864,15 +876,36 @@ mod tests {
 
     /// The actions this rule added ask nobody anything while it is off.
     #[tokio::test]
-    async fn creating_a_user_asks_only_while_the_rule_is_on() {
-        let authorizer = authorizer_with_settings(serde_json::json!({}), 1);
-        assert_eq!(
-            authorizer
-                .authorize(&SensitiveAction::CreateUser, &browser_principal(true))
-                .await
-                .unwrap(),
-            SensitiveActionDecision::Allow
-        );
+    async fn actions_added_with_the_rule_ask_only_while_it_is_on() {
+        for action in [
+            SensitiveAction::CreateUser,
+            SensitiveAction::RelaxSignInRules,
+            SensitiveAction::ChangeConsoleAccess,
+            SensitiveAction::CreateDeploymentToken { project_id: 3 },
+        ] {
+            for (settings, enrolled, expected) in [
+                (serde_json::json!({}), true, SensitiveActionDecision::Allow),
+                (serde_json::json!({}), false, SensitiveActionDecision::Allow),
+                (
+                    required(),
+                    false,
+                    SensitiveActionDecision::RequireVerification {
+                        mfa_setup_required: true,
+                    },
+                ),
+            ] {
+                let decision = authorizer_with_settings(settings, 1)
+                    .authorize(&action, &browser_principal(enrolled))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    decision,
+                    expected,
+                    "{} enrolled={enrolled}",
+                    action.as_str()
+                );
+            }
+        }
     }
 
     /// The rule fails closed: no answer about it is not "off".

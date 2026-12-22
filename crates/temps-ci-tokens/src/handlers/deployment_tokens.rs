@@ -217,6 +217,7 @@ async fn list_deployment_tokens(
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "The project, or the requested environment or deployment in it, was not found"),
         (status = 409, description = "Token with this name already exists"),
+        (status = 428, description = "This installation asks for the second factor before a token is created; nothing was created"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -230,6 +231,12 @@ async fn create_deployment_token(
     permission_guard!(auth, DeploymentTokensCreate);
     project_access_guard!(auth, project_id, app_state.project_access_checker);
     enforce_create_ceiling(&auth, request.permissions.as_deref())?;
+    require_sensitive_action(
+        app_state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        SensitiveAction::CreateDeploymentToken { project_id },
+    )
+    .await?;
 
     let response = app_state
         .deployment_token_service
@@ -465,7 +472,7 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        AuthContext::new_session(user, role)
+        AuthContext::new_persisted_session(user, role, 11)
     }
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -667,5 +674,56 @@ mod tests {
             .into_response();
             assert_eq!(response.status(), 200, "requested {requested}");
         }
+    }
+
+    struct AskFirst;
+
+    #[async_trait::async_trait]
+    impl temps_core::SensitiveActionAuthorizer for AskFirst {
+        async fn authorize(
+            &self,
+            action: &temps_core::SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<
+            temps_core::SensitiveActionDecision,
+            temps_core::SensitiveActionAuthorizationError,
+        > {
+            assert_eq!(
+                *action,
+                SensitiveAction::CreateDeploymentToken { project_id: 5 }
+            );
+            Ok(temps_core::SensitiveActionDecision::RequireVerification {
+                mfa_setup_required: false,
+            })
+        }
+    }
+
+    /// Where the second factor is asked for first, no token is created until
+    /// it is given: the database would refuse any statement here.
+    #[tokio::test]
+    async fn creating_a_token_waits_for_the_second_factor() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let state = Arc::new(DeploymentTokenAppState {
+            deployment_token_service: Arc::new(DeploymentTokenService::new(
+                Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+                Arc::new(temps_core::EncryptionService::new_from_password(
+                    "test-only-key",
+                )),
+            )),
+            audit_service: Arc::new(NoAudit),
+            project_access_checker: None,
+            sensitive_action_authorizer: Arc::new(AskFirst),
+        });
+        let request: CreateDeploymentTokenRequest =
+            serde_json::from_value(serde_json::json!({ "name": "pipeline" })).unwrap();
+        let response = create_deployment_token(
+            RequireAuth(auth_with(Role::Admin)),
+            State(state),
+            Path(5),
+            Json(request),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
     }
 }
