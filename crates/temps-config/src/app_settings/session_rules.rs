@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! How long a console session lasts, and when a settings change makes signing
+//! in easier.
+
+use super::*;
+
+/// Console session lifetime when none is configured: 7 days.
+pub const DEFAULT_SESSION_LIFETIME_HOURS: u32 = 168;
+/// Shortest configurable console session: one hour.
+pub const SESSION_LIFETIME_HOURS_MIN: u32 = 1;
+/// Longest configurable console session: 90 days.
+pub const SESSION_LIFETIME_HOURS_MAX: u32 = 90 * 24;
+
+/// Shortest configurable idle limit for a console session. A session's last
+/// use is recorded to the minute, so a shorter one could end a session in use.
+pub const SESSION_IDLE_MINUTES_MIN: u32 = 5;
+/// Longest configurable idle limit: 7 days.
+pub const SESSION_IDLE_MINUTES_MAX: u32 = 7 * 24 * 60;
+
+pub(super) fn default_session_lifetime_hours() -> u32 {
+    DEFAULT_SESSION_LIFETIME_HOURS
+}
+
+/// The idle limit in settings whose other sections do not all parse. A limit
+/// that is itself unreadable is the shortest one.
+pub(super) fn readable_idle_limit(settings: &serde_json::Value) -> Option<u32> {
+    match settings.get("session_idle_minutes") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(minutes) => Some(
+            minutes
+                .as_u64()
+                .and_then(|minutes| u32::try_from(minutes).ok())
+                .unwrap_or(SESSION_IDLE_MINUTES_MIN),
+        ),
+    }
+}
+
+impl AppSettings {
+    /// [`AppSettings::session_lifetime_hours`] within its allowed range, so a
+    /// hand-edited row cannot issue sessions that never expire or expire at
+    /// once.
+    pub fn effective_session_lifetime_hours(&self) -> u32 {
+        self.session_lifetime_hours
+            .clamp(SESSION_LIFETIME_HOURS_MIN, SESSION_LIFETIME_HOURS_MAX)
+    }
+
+    /// Refuse a session lifetime outside its allowed range, naming it.
+    pub fn validate_session_lifetime(&self) -> Result<(), String> {
+        if (SESSION_LIFETIME_HOURS_MIN..=SESSION_LIFETIME_HOURS_MAX)
+            .contains(&self.session_lifetime_hours)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "session_lifetime_hours must be between {SESSION_LIFETIME_HOURS_MIN} and \
+                 {SESSION_LIFETIME_HOURS_MAX}; got {}",
+                self.session_lifetime_hours
+            ))
+        }
+    }
+
+    /// Refuse an idle limit outside its allowed range, naming it.
+    pub fn validate_session_idle(&self) -> Result<(), String> {
+        match self.session_idle_minutes {
+            Some(minutes)
+                if !(SESSION_IDLE_MINUTES_MIN..=SESSION_IDLE_MINUTES_MAX).contains(&minutes) =>
+            {
+                Err(format!(
+                    "session_idle_minutes must be between {SESSION_IDLE_MINUTES_MIN} and \
+                     {SESSION_IDLE_MINUTES_MAX}, or null for no limit; got {minutes}"
+                ))
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    /// Whether `next` makes signing in, or staying signed in, easier than
+    /// these settings do: a second factor is no longer required somewhere, or
+    /// a console session may last longer.
+    pub fn sign_in_rules_relaxed_by(&self, next: &Self) -> bool {
+        let turned_off = |before: bool, after: bool| before && !after;
+        let idle = |settings: &Self| settings.session_idle_minutes.unwrap_or(u32::MAX);
+        turned_off(self.require_mfa_for_admins, next.require_mfa_for_admins)
+            || turned_off(
+                self.require_mfa_for_all_users,
+                next.require_mfa_for_all_users,
+            )
+            || turned_off(
+                self.require_mfa_for_sensitive_actions,
+                next.require_mfa_for_sensitive_actions,
+            )
+            || next.effective_session_lifetime_hours() > self.effective_session_lifetime_hours()
+            || idle(next) > idle(self)
+    }
+}
