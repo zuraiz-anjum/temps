@@ -7,6 +7,7 @@ use crate::services::test_support::{
     environment_preview_project,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, IntoActiveModel};
+use temps_entities::projects;
 
 fn link(project_id: i32, environment: Option<i32>, database: &str) -> LinkedDatabase {
     LinkedDatabase {
