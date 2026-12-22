@@ -95,6 +95,8 @@ export function deploymentTokenErrorMessage(error: unknown): string {
 
 /** The fields of a token that say whether deploys inject it. */
 export interface InjectedTokenState {
+  /** `telemetry` for the send-only token of an environment's exporter. */
+  managed_purpose?: string | null
   auto_injected: boolean
   is_active: boolean
   environment_id?: number | null
@@ -126,8 +128,9 @@ export function deploymentTokenStatus(
 }
 
 /**
- * What the token list says under the token deploys inject as
- * `TEMPS_API_TOKEN`, or `null` for any other token. Deploys respect its
+ * What the token list says under the tokens Temps manages, or `null` for any
+ * other token: the one deploys inject as `TEMPS_API_TOKEN`, and the one that
+ * only carries telemetry. Deploys respect its
  * state: while it is inactive or expired Temps injects no token (a
  * `TEMPS_API_TOKEN` the project set itself is left in place).
  */
@@ -135,6 +138,11 @@ export function injectedTokenNote(
   token: InjectedTokenState,
   now: number = Date.now()
 ): string | null {
+  if (token.managed_purpose === 'telemetry') {
+    return token.is_active && !deploymentTokenExpired(token, now)
+      ? 'Sends the environment’s telemetry, and nothing else'
+      : 'The environment’s telemetry is not accepted while this is inactive'
+  }
   if (!token.auto_injected) return null
   if (deploymentTokenExpired(token, now)) {
     return 'Expired: Temps injects no TEMPS_API_TOKEN into deploys'

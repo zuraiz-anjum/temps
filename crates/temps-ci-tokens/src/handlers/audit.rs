@@ -13,6 +13,17 @@ pub struct DeploymentTokenRotatedAudit {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DeploymentApiAccessChangedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub previous_mode: &'static str,
+    pub mode: &'static str,
+    pub features: Vec<&'static str>,
+    /// Tokens running deployments hold that got the new permissions.
+    pub updated_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CiBuildAudit {
     pub context: AuditContext,
     pub action: String,
@@ -46,6 +57,10 @@ macro_rules! impl_audit_operation {
 }
 
 impl_audit_operation!(DeploymentTokenRotatedAudit, "DEPLOYMENT_TOKEN_ROTATED");
+impl_audit_operation!(
+    DeploymentApiAccessChangedAudit,
+    "DEPLOYMENT_API_ACCESS_CHANGED"
+);
 impl AuditOperation for CiBuildAudit {
     fn operation_type(&self) -> String {
         "CI_BUILD_DISPATCH".into()

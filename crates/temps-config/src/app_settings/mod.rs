@@ -8,6 +8,7 @@ use temps_core::{
     ClickHouseCompression, EncryptionService, ObservabilityRetentionSettings,
     MAX_ANALYTICS_RETENTION_DAYS, MIN_ANALYTICS_RETENTION_DAYS,
 };
+use temps_entities::project_deployment_api_access::DeploymentApiAccess;
 use utoipa::ToSchema;
 
 mod env_migration;
@@ -355,6 +356,14 @@ pub struct AppSettings {
     /// restarting the binary.
     #[serde(default)]
     pub require_mfa_for_admins: bool,
+
+    /// What the deployments of a project created from now on may do in the
+    /// Temps API, until the project chooses for itself. `full`, the default,
+    /// is what every project had before the choice existed. A trigger on
+    /// `projects` reads it from the stored settings row, by this name.
+    /// Projects that exist are not changed.
+    #[serde(default)]
+    pub default_deployment_api_access: DeploymentApiAccess,
 
     /// Share verified external-plugin installation counts with the official
     /// registry. Defaults to off; each plugin receives an unlinkable ID.
@@ -2697,6 +2706,7 @@ impl Default for AppSettings {
             shield: ShieldSettings::default(),
             setup_complete: false,
             require_mfa_for_admins: false,
+            default_deployment_api_access: DeploymentApiAccess::Full,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
             self_update: None,

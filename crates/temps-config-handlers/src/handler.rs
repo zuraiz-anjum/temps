@@ -46,6 +46,7 @@ use temps_core::{
     problemdetails::Problem, AuditContext, AuditLogger, AuditOperation, ClickHouseCompression,
     ObservabilityRetentionSettings, PublicHostnameStrategy, RequestMetadata,
 };
+use temps_entities::project_deployment_api_access::DeploymentApiAccess;
 use tracing::{error, info, warn};
 use utoipa::{OpenApi, ToSchema};
 
@@ -694,6 +695,10 @@ pub struct AppSettingsResponse {
     /// When enabled, Admin-role accounts without MFA enrolled are rejected
     /// at password login (bherila/temps#32). SSO/OIDC logins are unaffected.
     pub require_mfa_for_admins: bool,
+
+    /// What the deployments of a new project may do in the Temps API until
+    /// the project chooses for itself.
+    pub default_deployment_api_access: DeploymentApiAccess,
 
     /// On-demand (lazy) HTTP-01 TLS issuance (ADR-018). No sensitive content,
     /// passed through as-is so operators can see whether on-demand
@@ -1403,6 +1408,7 @@ impl From<AppSettings> for AppSettingsResponse {
             trusted_private_networks: settings.trusted_private_networks,
             setup_complete: settings.setup_complete,
             require_mfa_for_admins: settings.require_mfa_for_admins,
+            default_deployment_api_access: settings.default_deployment_api_access,
             on_demand_tls: settings.on_demand_tls,
             cluster_dns: settings.cluster_dns,
             build_limits: settings.build_limits,

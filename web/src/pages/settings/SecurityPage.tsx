@@ -29,7 +29,23 @@ import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSettingsPage, useUpdateSettings } from '@/hooks/useSettings'
 import { useFormBaseRevision } from '@/hooks/useFormBaseRevision'
-import { AlertCircle, Globe, LockKeyhole, Network, Shield } from 'lucide-react'
+import type { DeploymentApiAccess } from '@/api/client'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { API_ACCESS_MODES } from '@/lib/deployment-api-access'
+import {
+  AlertCircle,
+  Globe,
+  KeyRound,
+  LockKeyhole,
+  Network,
+  Shield,
+} from 'lucide-react'
 import { useEffect } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
@@ -73,6 +89,7 @@ export function SecurityPage() {
       trusted_proxy_cidrs_text: '',
       block_unrouted_hosts: true,
       unrouted_allowed_hosts_text: '',
+      default_deployment_api_access: 'full',
     },
   })
 
@@ -104,6 +121,11 @@ export function SecurityPage() {
   const blockUnroutedHosts = useWatch({
     control,
     name: 'block_unrouted_hosts',
+  })
+
+  const defaultApiAccess = useWatch({
+    control,
+    name: 'default_deployment_api_access',
   })
 
   useEffect(() => {
@@ -142,6 +164,8 @@ export function SecurityPage() {
           trusted_private_networks_text: (
             settings.trusted_private_networks ?? []
           ).join('\n'),
+          default_deployment_api_access:
+            settings.default_deployment_api_access ?? 'full',
           block_unrouted_hosts: settings.unrouted_hosts?.block ?? true,
           unrouted_allowed_hosts_text: (
             settings.unrouted_hosts?.allowed_hosts ?? []
@@ -258,6 +282,41 @@ export function SecurityPage() {
             When off, omits proxy-added branding, keeping required protocol
             names and license notices. Existing policies for application headers
             still apply.
+          </p>
+        </SettingsSection>
+        <SettingsSection
+          id="deployment-api-access"
+          title="App access to the Temps API"
+          description="What the apps of a new project may do until the project chooses"
+          icon={KeyRound}
+        >
+          <Label htmlFor="default-deployment-api-access">New projects</Label>
+          <Select
+            value={defaultApiAccess}
+            onValueChange={(value) =>
+              setValue(
+                'default_deployment_api_access',
+                value as DeploymentApiAccess,
+                { shouldDirty: true }
+              )
+            }
+          >
+            <SelectTrigger
+              id="default-deployment-api-access"
+              className="w-full sm:w-80"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {API_ACCESS_MODES.map((mode) => (
+                <SelectItem key={mode.value} value={mode.value}>
+                  {mode.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <p className="text-sm text-muted-foreground">
+            Existing projects keep what they have.
           </p>
         </SettingsSection>
         <SettingsSection

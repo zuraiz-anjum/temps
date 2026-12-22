@@ -1006,7 +1006,7 @@ impl WorkflowPlanner {
                     }
                     DeploymentTokenAccess::ExistingOnly => match self
                         .deployment_token_service
-                        .find_deployment_token(project.id, Some(environment.id))
+                        .find_token_to_inject(project.id, Some(environment.id))
                         .await
                         .transpose()
                     {
@@ -1029,7 +1029,24 @@ impl WorkflowPlanner {
                         }
                     },
                 };
-                otel_token = injected.otel_token;
+                let telemetry_token = match token_access {
+                    DeploymentTokenAccess::MintIfMissing => self
+                        .deployment_token_service
+                        .get_or_create_telemetry_token(project.id, environment.id)
+                        .await
+                        .map(Some),
+                    DeploymentTokenAccess::ExistingOnly => {
+                        self.deployment_token_service
+                            .find_telemetry_token(project.id, environment.id)
+                            .await
+                    }
+                };
+                otel_token = super::env_resolver::telemetry_credential(
+                    telemetry_token,
+                    injected.otel_token,
+                    project.id,
+                    environment.id,
+                );
                 token_uploads_source_maps = injected.uploads_source_maps;
             }
             Err(e) => {
@@ -1046,7 +1063,8 @@ impl WorkflowPlanner {
 
         // 5. OpenTelemetry environment variables for automatic instrumentation
         // Standard OTel SDK env vars so deployed apps can send traces/metrics/logs
-        // without any manual configuration. Uses the same deployment token for auth.
+        // without any manual configuration. Authenticates with the environment's
+        // telemetry token, which can do nothing else.
         // See: https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/
         if let Some(api_url) = env_vars_map.get("TEMPS_API_URL").cloned() {
             env_vars_map.insert(
@@ -1059,8 +1077,8 @@ impl WorkflowPlanner {
             );
 
             // Always include the project slug so authentication failures retain
-            // project context. Authorization is added when the deployment
-            // token was provided and may write telemetry.
+            // project context. Authorization is added when there is a
+            // credential that may write telemetry.
             let existing_headers = env_vars_map
                 .get("OTEL_EXPORTER_OTLP_HEADERS")
                 .map(String::as_str);
