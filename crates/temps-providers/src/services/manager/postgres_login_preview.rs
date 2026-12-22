@@ -5,15 +5,14 @@
 //! do, before anything is switched.
 
 use super::project_postgres_login::project_login_applies_to_service;
-use super::restored_databases::{short, LinkedDatabase};
+use super::restored_databases::LinkedDatabase;
 use crate::services::*;
 use futures::{stream, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
-use temps_entities::{project_postgres_logins, project_services, projects};
-use temps_providers_postgres::postgres::project_login::{
-    project_login_read_command, ProjectLoginAccess,
+use temps_entities::{
+    environment_postgres_logins, environments, project_postgres_logins, project_services, projects,
 };
+use temps_providers_postgres::postgres::project_login::ProjectLoginAccess;
 use temps_providers_postgres::postgres::project_login_preview::{
     database_preview_sql, server_preview_sql, DatabasePreview, ServerPreview,
 };
@@ -23,8 +22,7 @@ use temps_providers_postgres::postgres::project_login_preview::{
 const MAX_PREVIEWED_DATABASES: usize = 50;
 /// Databases inspected at once, across the project's services.
 const CONCURRENT_READS: usize = 4;
-const READ_TIMEOUT: Duration = Duration::from_secs(20);
-const STANDALONE_PORT: u16 = 5432;
+const SHARED: &str = "The database is also linked to another project or environment";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginPreviewOutcome {
@@ -67,14 +65,13 @@ pub struct PostgresLoginPreview {
     pub truncated: bool,
 }
 
-/// Where a service's administrator queries run.
-#[derive(Clone)]
-struct AdminTarget {
-    node_id: Option<i32>,
-    container: String,
-    port: u16,
-    user: String,
-    password: String,
+/// The roles Temps recorded for the project on one service.
+#[derive(Debug, Default)]
+struct ProjectRoles {
+    /// Owning a database with one of these needs no change.
+    in_use: Vec<String>,
+    /// A database of one of these is handed over like the administrator's.
+    movable: Vec<String>,
 }
 
 /// The outcome for a database whose owner is known, without reading it.
@@ -82,14 +79,15 @@ struct AdminTarget {
 fn outcome_from_owner(
     owner: Option<&str>,
     administrator: &str,
-    project_role: Option<&str>,
+    roles: &ProjectRoles,
 ) -> Option<(LoginPreviewOutcome, Vec<String>)> {
+    let is = |roles: &[String], owner: &str| roles.iter().any(|role| role == owner);
     match owner {
         None => Some((LoginPreviewOutcome::New, Vec::new())),
-        Some(owner) if Some(owner) == project_role => {
+        Some(owner) if is(&roles.in_use, owner) => {
             Some((LoginPreviewOutcome::AlreadyScoped, Vec::new()))
         }
-        Some(owner) if owner == administrator => None,
+        Some(owner) if owner == administrator || is(&roles.movable, owner) => None,
         Some(owner) => Some((
             LoginPreviewOutcome::Blocked,
             vec![format!(
@@ -143,6 +141,33 @@ impl ExternalServiceManager {
         &self,
         project_id: i32,
     ) -> Result<PostgresLoginPreview, ExternalServiceError> {
+        self.preview_postgres_login(project_id, None).await
+    }
+
+    /// The same for `environment_id` using a login of its own.
+    pub async fn preview_environment_postgres_login(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<PostgresLoginPreview, ExternalServiceError> {
+        environments::Entity::find_by_id(environment_id)
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .filter(environments::Column::DeletedAt.is_null())
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(ExternalServiceError::EnvironmentNotFound {
+                environment_id,
+                project_id,
+            })?;
+        self.preview_postgres_login(project_id, Some(environment_id))
+            .await
+    }
+
+    async fn preview_postgres_login(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+    ) -> Result<PostgresLoginPreview, ExternalServiceError> {
         projects::Entity::find_by_id(project_id)
             .filter(projects::Column::DeletedAt.is_null())
             .one(self.db.as_ref())
@@ -163,23 +188,25 @@ impl ExternalServiceManager {
         }
         let service_ids: Vec<_> = services.keys().copied().collect();
         let links = self.linked_databases_on_services(&service_ids).await?;
+        // The databases this preview is about, and those with other readers.
+        let is_own = |link: &LinkedDatabase| {
+            link.project_id == project_id
+                && environment_id.is_none_or(|id| {
+                    link.environment
+                        .as_ref()
+                        .is_none_or(|environment| environment.id == id)
+                })
+        };
         let shared: BTreeSet<(i32, String)> = links
             .iter()
-            .filter(|(_, link)| link.project_id != project_id)
+            .filter(|(_, link)| {
+                !is_own(link) || (environment_id.is_some() && link.environment.is_none())
+            })
             .map(|(service_id, link)| (*service_id, link.database.clone()))
             .collect();
-        let roles: BTreeMap<i32, String> = project_postgres_logins::Entity::find()
-            .filter(project_postgres_logins::Column::ProjectId.eq(project_id))
-            .all(self.db.as_ref())
-            .await?
-            .into_iter()
-            .map(|login| (login.service_id, ProjectLoginAccess::role_name(login.id)))
-            .collect();
+        let roles = self.recorded_roles(project_id, environment_id).await?;
 
-        let mut own: Vec<_> = links
-            .into_iter()
-            .filter(|(_, link)| link.project_id == project_id)
-            .collect();
+        let mut own: Vec<_> = links.into_iter().filter(|(_, link)| is_own(link)).collect();
         let truncated = own.len() > MAX_PREVIEWED_DATABASES;
         own.truncate(MAX_PREVIEWED_DATABASES);
         let mut by_service: BTreeMap<i32, Vec<LinkedDatabase>> = BTreeMap::new();
@@ -187,6 +214,7 @@ impl ExternalServiceManager {
             by_service.entry(service_id).or_default().push(link);
         }
 
+        let no_roles = ProjectRoles::default();
         let mut databases = Vec::new();
         for (service_id, links) in by_service {
             let Some(service) = services.get(&service_id) else {
@@ -197,7 +225,7 @@ impl ExternalServiceManager {
                     service,
                     links,
                     &shared,
-                    roles.get(&service_id).map(String::as_str),
+                    roles.get(&service_id).unwrap_or(&no_roles),
                 )
                 .await?,
             );
@@ -208,12 +236,42 @@ impl ExternalServiceManager {
         })
     }
 
+    async fn recorded_roles(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+    ) -> Result<BTreeMap<i32, ProjectRoles>, ExternalServiceError> {
+        let project = project_postgres_logins::Entity::find()
+            .filter(project_postgres_logins::Column::ProjectId.eq(project_id))
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|login| (login.service_id, login.id, None));
+        let environments = environment_postgres_logins::Entity::find()
+            .filter(environment_postgres_logins::Column::ProjectId.eq(project_id))
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|login| (login.service_id, login.id, Some(login.environment_id)));
+        let mut roles: BTreeMap<i32, ProjectRoles> = BTreeMap::new();
+        for (service_id, login, login_environment) in project.chain(environments) {
+            let roles = roles.entry(service_id).or_default();
+            let role = ProjectLoginAccess::role_name(login);
+            if environment_id.is_none() || login_environment == environment_id {
+                roles.in_use.push(role);
+            } else {
+                roles.movable.push(role);
+            }
+        }
+        Ok(roles)
+    }
+
     async fn preview_service_databases(
         &self,
         service: &external_services::Model,
         links: Vec<LinkedDatabase>,
         shared: &BTreeSet<(i32, String)>,
-        project_role: Option<&str>,
+        roles: &ProjectRoles,
     ) -> Result<Vec<DatabaseLoginPreview>, ExternalServiceError> {
         let all = |outcome: LoginPreviewOutcome, reason: String| {
             links
@@ -264,15 +322,10 @@ impl ExternalServiceManager {
             .map(|link| async move {
                 let preview = DatabaseLoginPreview::new(service, &link);
                 if shared.contains(&(service.id, link.database.clone())) {
-                    return preview.with(
-                        LoginPreviewOutcome::Blocked,
-                        vec!["The database is also linked to another project".into()],
-                    );
+                    return preview.with(LoginPreviewOutcome::Blocked, vec![SHARED.into()]);
                 }
                 let owner = server.owners.get(&link.database).map(String::as_str);
-                if let Some((outcome, reasons)) =
-                    outcome_from_owner(owner, &target.user, project_role)
-                {
+                if let Some((outcome, reasons)) = outcome_from_owner(owner, &target.user, roles) {
                     return preview.with(outcome, reasons);
                 }
                 let objects: Result<DatabasePreview, _> = self
@@ -280,7 +333,7 @@ impl ExternalServiceManager {
                         service.id,
                         target,
                         &link.database,
-                        &database_preview_sql(&target.user),
+                        &database_preview_sql(owner.unwrap_or(&target.user)),
                     )
                     .await;
                 match objects {
@@ -300,118 +353,6 @@ impl ExternalServiceManager {
             .collect()
             .await)
     }
-
-    /// The container and credential for administrator queries on a service:
-    /// the standalone container, or the cluster's current primary.
-    async fn postgres_admin_target(
-        &self,
-        service: &external_services::Model,
-        parameters: &HashMap<String, serde_json::Value>,
-    ) -> Result<AdminTarget, ExternalServiceError> {
-        let text = |key: &str| {
-            parameters
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        };
-        let user = text("username").unwrap_or_else(|| "postgres".into());
-        let password = text("password").unwrap_or_default();
-        if service.topology == "cluster" {
-            let primary = self
-                .get_cluster_primary_member(service.id)
-                .await?
-                .ok_or_else(|| ExternalServiceError::InternalError {
-                    reason: format!("PostgreSQL cluster {} has no writer", service.id),
-                })?;
-            let (_, port) = self.stored_member_endpoint(service.id, &primary).await?;
-            return Ok(AdminTarget {
-                node_id: primary.node_id,
-                container: primary.container_name,
-                port,
-                user,
-                password,
-            });
-        }
-        let container = self
-            .service_metadata(service.id, &service.name, ServiceType::Postgres, parameters)?
-            .container_name();
-        Ok(AdminTarget {
-            node_id: service.node_id,
-            container,
-            port: STANDALONE_PORT,
-            user,
-            password,
-        })
-    }
-
-    async fn read_as_postgres_admin<T: serde::de::DeserializeOwned>(
-        &self,
-        service_id: i32,
-        target: &AdminTarget,
-        database: &str,
-        statement: &str,
-    ) -> Result<T, ExternalServiceError> {
-        let failed = |reason: String| ExternalServiceError::InternalError {
-            reason: format!(
-                "Could not read database '{database}' of PostgreSQL service {service_id}: {reason}"
-            ),
-        };
-        let (command, environment) = project_login_read_command(
-            &target.user,
-            &target.password,
-            target.port,
-            database,
-            statement,
-        );
-        let run = self.exec_as_postgres(target, command, environment);
-        let (exit, stdout, stderr) = tokio::time::timeout(READ_TIMEOUT, run)
-            .await
-            .map_err(|_| failed(format!("no answer within {}s", READ_TIMEOUT.as_secs())))??;
-        if exit != 0 {
-            return Err(failed(short(&stderr)));
-        }
-        serde_json::from_str(stdout.trim())
-            .map_err(|error| failed(format!("unexpected answer: {error}")))
-    }
-
-    async fn exec_as_postgres(
-        &self,
-        target: &AdminTarget,
-        command: Vec<String>,
-        environment: HashMap<String, String>,
-    ) -> Result<(i64, String, String), ExternalServiceError> {
-        if let Some(node_id) = target.node_id {
-            let client = self.get_remote_client(node_id).await?;
-            let result = client
-                .exec_in_service(crate::remote_service_client::RemoteExecParams {
-                    container_name: target.container.clone(),
-                    command,
-                    environment,
-                    user: Some("postgres".into()),
-                    detach: false,
-                })
-                .await
-                .map_err(|error| ExternalServiceError::InternalError {
-                    reason: format!(
-                        "Could not run psql in '{}' on node {node_id}: {error}",
-                        target.container
-                    ),
-                })?;
-            return Ok((result.exit_code, result.stdout, result.stderr));
-        }
-        let environment: Vec<_> = environment
-            .into_iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect();
-        self.exec_in_local_container_with_env(
-            &target.container,
-            &command,
-            Some("postgres"),
-            Some(environment.iter().map(String::as_str).collect()),
-        )
-        .await
-    }
 }
 
 #[cfg(test)]
@@ -420,21 +361,34 @@ mod tests {
 
     const ROLE: &str = "temps_project_00000000000000000000000000000001";
 
+    fn roles(in_use: &[&str], movable: &[&str]) -> ProjectRoles {
+        let owned = |roles: &[&str]| roles.iter().map(|role| role.to_string()).collect();
+        ProjectRoles {
+            in_use: owned(in_use),
+            movable: owned(movable),
+        }
+    }
+
     #[test]
     fn a_missing_database_is_created_and_an_owned_one_stays() {
         assert_eq!(
-            outcome_from_owner(None, "postgres", None),
+            outcome_from_owner(None, "postgres", &roles(&[], &[])),
             Some((LoginPreviewOutcome::New, Vec::new()))
         );
         assert_eq!(
-            outcome_from_owner(Some(ROLE), "postgres", Some(ROLE)),
+            outcome_from_owner(Some(ROLE), "postgres", &roles(&[ROLE], &[])),
             Some((LoginPreviewOutcome::AlreadyScoped, Vec::new()))
         );
     }
 
     #[test]
-    fn the_administrators_database_is_decided_by_its_objects() {
-        assert_eq!(outcome_from_owner(Some("postgres"), "postgres", None), None);
+    fn a_database_that_can_move_is_decided_by_its_objects() {
+        for owner in ["postgres", ROLE] {
+            assert_eq!(
+                outcome_from_owner(Some(owner), "postgres", &roles(&[], &[ROLE])),
+                None
+            );
+        }
         assert_eq!(
             outcome_from_objects(&DatabasePreview {
                 transferable: 12,
@@ -447,8 +401,9 @@ mod tests {
     #[test]
     fn another_projects_login_blocks_the_switch() {
         // A project that has no login yet must not claim one it does not own.
-        for own in [None, Some("temps_project_00000000000000000000000000000002")] {
-            let (outcome, reasons) = outcome_from_owner(Some(ROLE), "postgres", own).unwrap();
+        const OTHER: &str = "temps_project_00000000000000000000000000000002";
+        for own in [roles(&[], &[]), roles(&[OTHER], &[OTHER])] {
+            let (outcome, reasons) = outcome_from_owner(Some(ROLE), "postgres", &own).unwrap();
             assert_eq!(outcome, LoginPreviewOutcome::Blocked);
             assert!(reasons[0].contains(ROLE));
         }

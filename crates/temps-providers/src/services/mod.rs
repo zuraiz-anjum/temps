@@ -81,6 +81,7 @@ pub use manager::{
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
 pub use manager::{DatabaseLoginPreview, LoginPreviewOutcome, PostgresLoginPreview};
+pub use manager::{EnvironmentPostgresLogin, PostgresLoginNotSettled, PostgresLoginScope};
 pub use manager::{FencedMemberStatus, SwitchoverPhase, SwitchoverRegistry, SwitchoverStatus};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,

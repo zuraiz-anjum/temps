@@ -6,6 +6,7 @@ pub mod audit;
 pub mod cluster_dns_handlers;
 pub mod data_import_handlers;
 #[allow(clippy::module_inception)]
+pub mod environment_postgres_login_handlers;
 pub mod handlers;
 pub mod healthcheck_handlers;
 pub mod link_database_handlers;

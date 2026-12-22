@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { previewProjectPostgresLoginOptions } from '@/api/client/@tanstack/react-query.gen'
+import {
+  previewEnvironmentPostgresLoginOptions,
+  previewProjectPostgresLoginOptions,
+} from '@/api/client/@tanstack/react-query.gen'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -15,16 +18,35 @@ import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 
 /** What the next deployment would do to each linked database. */
-export function PostgresLoginPreview({ projectId }: { projectId: number }) {
+export function PostgresLoginPreview({
+  projectId,
+  environmentId,
+}: {
+  projectId: number
+  /** Preview a login of this environment's own instead of the project's. */
+  environmentId?: number
+}) {
   const [requested, setRequested] = useState(false)
-  const preview = useQuery({
-    ...previewProjectPostgresLoginOptions({ path: { project_id: projectId } }),
+  // Reads the database servers, so only when asked.
+  const onRequest = {
     enabled: requested,
-    // Reads the database servers, so only when asked.
     staleTime: Infinity,
     refetchOnWindowFocus: false,
     retry: false,
+  }
+  const forProject = useQuery({
+    ...previewProjectPostgresLoginOptions({ path: { project_id: projectId } }),
+    ...onRequest,
+    enabled: requested && environmentId === undefined,
   })
+  const forEnvironment = useQuery({
+    ...previewEnvironmentPostgresLoginOptions({
+      path: { project_id: projectId, environment_id: environmentId ?? 0 },
+    }),
+    ...onRequest,
+    enabled: requested && environmentId !== undefined,
+  })
+  const preview = environmentId === undefined ? forProject : forEnvironment
 
   return (
     <div className="space-y-3">
