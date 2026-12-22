@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! How long a console session lasts, and when a settings change makes signing
-//! in easier.
+//! How long a console session lasts, who needs a second factor to get one,
+//! and when a settings change makes signing in easier.
 
 use super::*;
 
@@ -93,5 +93,23 @@ impl AppSettings {
             )
             || next.effective_session_lifetime_hours() > self.effective_session_lifetime_hours()
             || idle(next) > idle(self)
+    }
+
+    /// Whether somebody needs a second factor to sign in.
+    pub fn requires_mfa(&self, is_admin: bool) -> bool {
+        self.require_mfa_for_all_users || (self.require_mfa_for_admins && is_admin)
+    }
+
+    /// Whether a password alone lets somebody without a second factor set one
+    /// up while signing in.
+    pub fn enrols_mfa_with_password(&self, is_admin: bool) -> bool {
+        self.require_mfa_for_all_users && !self.forbids_mfa_setup_with_password(is_admin)
+    }
+
+    /// Whether somebody may never set up a second factor on the strength of
+    /// a password alone: an administrator `require_mfa_for_admins` covers. A
+    /// stolen administrator password would otherwise claim the factor.
+    pub fn forbids_mfa_setup_with_password(&self, is_admin: bool) -> bool {
+        self.require_mfa_for_admins && is_admin
     }
 }
