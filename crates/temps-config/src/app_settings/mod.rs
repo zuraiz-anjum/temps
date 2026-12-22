@@ -350,6 +350,19 @@ pub struct AppSettings {
     #[serde(default)]
     pub require_mfa_for_admins: bool,
 
+    /// When `true`, every person needs a second factor to sign in, whatever
+    /// their role. One who has none sets it up while signing in, with a
+    /// password or through single sign-on, before a session is issued. A
+    /// session that began without a second factor stops working, and its
+    /// owner signs in again. API keys, CLI logins and deployment tokens are
+    /// not sign-ins and keep working. Defaults to off.
+    ///
+    /// `require_mfa_for_admins` stays the stricter rule for administrators:
+    /// with both on, an administrator without a second factor cannot set one
+    /// up with a password alone.
+    #[serde(default)]
+    pub require_mfa_for_all_users: bool,
+
     /// How long a console session lasts after sign-in, in hours. Applies to
     /// sessions issued after a change; existing sessions keep the expiry
     /// they were issued with. Defaults to 168 (7 days). Values outside
@@ -2701,6 +2714,7 @@ impl Default for AppSettings {
             shield: ShieldSettings::default(),
             setup_complete: false,
             require_mfa_for_admins: false,
+            require_mfa_for_all_users: false,
             session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
@@ -2987,15 +3001,20 @@ impl AppSettings {
                     .and_then(|hours| u32::try_from(hours).ok())
                     .unwrap_or(SESSION_LIFETIME_HOURS_MIN),
             };
-            // Nor may an unrelated bad section switch off the admin MFA rule.
-            let require_mfa_for_admins = value
-                .get("require_mfa_for_admins")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or_default();
+            // Nor may an unrelated bad section switch off the MFA rules.
+            let mfa_rule = |name: &str| {
+                value
+                    .get(name)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or_default()
+            };
+            let require_mfa_for_admins = mfa_rule("require_mfa_for_admins");
+            let require_mfa_for_all_users = mfa_rule("require_mfa_for_all_users");
             Self {
                 anonymous_telemetry_enabled,
                 session_lifetime_hours,
                 require_mfa_for_admins,
+                require_mfa_for_all_users,
                 expose_platform_identity,
                 clickhouse,
                 on_demand_tls,
@@ -3005,6 +3024,18 @@ impl AppSettings {
                 ..Self::default()
             }
         })
+    }
+
+    /// Whether somebody needs a second factor to sign in.
+    pub fn requires_mfa(&self, is_admin: bool) -> bool {
+        self.require_mfa_for_all_users || (self.require_mfa_for_admins && is_admin)
+    }
+
+    /// Whether a password alone lets somebody without a second factor set one
+    /// up while signing in. Not for an administrator `require_mfa_for_admins`
+    /// covers: a stolen administrator password would then claim the factor.
+    pub fn enrols_mfa_with_password(&self, is_admin: bool) -> bool {
+        self.require_mfa_for_all_users && !(self.require_mfa_for_admins && is_admin)
     }
 
     /// Convert settings to JSON value

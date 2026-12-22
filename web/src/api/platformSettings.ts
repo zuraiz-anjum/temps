@@ -484,6 +484,9 @@ export function buildPlatformSettingsUpdateBody(
       // Sent only by the Security page's save, which edits it; the server
       // keeps an omitted value, so another page never rewrites the lifetime.
       session_lifetime_hours: changed.session_lifetime_hours,
+      // Likewise: who needs a second factor changes only on that page.
+      require_mfa_for_all_users: changed.require_mfa_for_all_users,
+      require_mfa_for_admins: changed.require_mfa_for_admins,
     }
   return body
 }

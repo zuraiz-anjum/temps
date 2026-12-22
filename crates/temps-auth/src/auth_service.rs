@@ -88,7 +88,7 @@ pub enum AuthError {
     )]
     MfaRequired { user_id: i32 },
     #[error(
-        "User {user_id} holds the admin role without a second factor and require_mfa_for_admins is on; a single sign-on session needs an enrolment first"
+        "User {user_id} has no second factor and this instance requires one; a session needs an enrolment first"
     )]
     MfaEnrolmentRequired { user_id: i32 },
 }
@@ -98,8 +98,8 @@ pub enum AuthError {
 pub(crate) enum SsoSecondFactor {
     /// The user has a second factor: the sign-in waits for a code from it.
     Verify,
-    /// `require_mfa_for_admins` applies and the user has none: the sign-in
-    /// waits for an enrolment.
+    /// The instance requires one and the user has none: the sign-in waits
+    /// for an enrolment.
     Enrol,
     /// The sign-in completes without a second factor.
     NotRequired,
@@ -342,14 +342,19 @@ impl AuthService {
         if second_factor == SecondFactor::NotPresented && user.mfa_enabled {
             return Err(AuthError::MfaRequired { user_id });
         }
-        // A single sign-on decided whether `require_mfa_for_admins` applies
-        // before it asked for this session. A role confirmation that granted
+        // The sign-in decided whether a second factor is required before it
+        // asked for this session. A role confirmation that granted
         // admin in the meantime ended the user's sessions under the exclusive
         // lock this shared lock waits for, but this one did not exist yet, so
         // the policy is checked again here against the roles as they are now.
-        if issuer.is_some()
-            && second_factor == SecondFactor::NotPresented
-            && admin_needs_second_factor_on(transaction, &user).await?
+        // A password sign-in refused an administrator `require_mfa_for_admins`
+        // covers before it came here, so only the rule for everybody is left.
+        if second_factor == SecondFactor::NotPresented
+            && !user.mfa_enabled
+            && match issuer {
+                Some(_) => needs_second_factor_on(transaction, &user).await?,
+                None => mfa_required_for_everybody_on(transaction).await?,
+            }
         {
             return Err(AuthError::MfaEnrolmentRequired { user_id });
         }
@@ -447,6 +452,14 @@ impl AuthService {
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| AuthError::NotFound("User not found or deleted".to_string()))?;
+
+        // A session without a second factor ends when everybody needs one:
+        // its owner signs in again and sets one up. Checked here because
+        // every way of using a session comes through here. One more read, and
+        // only for a user without a second factor.
+        if !user.mfa_enabled && mfa_required_for_everybody_on(self.db.as_ref()).await? {
+            return Err(AuthError::MfaEnrolmentRequired { user_id: user.id });
+        }
 
         Ok(VerifiedSession {
             user,
@@ -615,8 +628,10 @@ impl AuthService {
     /// `oidc_handler::complete_oidc_login`).
     ///
     /// Same filters as `verify_mfa_challenge` (token, not expired,
-    /// `mfa_pending`), plus an `oidc:` origin: a password sign-in never opens
-    /// an enrolment challenge, so its challenge cannot start one.
+    /// `mfa_pending`), plus where the challenge came from: single sign-on
+    /// (an `oidc:` origin), or a password while
+    /// [`AppSettings::enrols_mfa_with_password`](temps_config::AppSettings::enrols_mfa_with_password)
+    /// allows that.
     pub(crate) async fn sso_enrolment_challenge_user(
         &self,
         session_token: &str,
@@ -634,14 +649,20 @@ impl AuthService {
         else {
             return Ok(EnrolmentChallenge::Missing);
         };
-        if !challenge
+        let from_sso = challenge
             .mfa_pending_origin
             .as_deref()
-            .is_some_and(|origin| origin.starts_with("oidc:"))
-        {
-            return Ok(EnrolmentChallenge::NotSso {
-                user_id: challenge.user_id,
-            });
+            .is_some_and(|origin| origin.starts_with("oidc:"));
+        if !from_sso {
+            let is_admin = holds_admin_role(self.db.as_ref(), challenge.user_id).await?;
+            if !get_settings_on(self.db.as_ref())
+                .await?
+                .enrols_mfa_with_password(is_admin)
+            {
+                return Ok(EnrolmentChallenge::PasswordNotEnough {
+                    user_id: challenge.user_id,
+                });
+            }
         }
         let Some(user) = temps_entities::users::Entity::find_by_id(challenge.user_id)
             .filter(temps_entities::users::Column::DeletedAt.is_null())
@@ -1367,8 +1388,8 @@ impl AuthService {
     }
 
     /// The second-factor step a single sign-on of `user` takes before it
-    /// gets a session: verify the factor the user has, enrol one because
-    /// `require_mfa_for_admins` applies to them, or none.
+    /// gets a session: verify the factor the user has, enrol one because the
+    /// instance requires it of them, or none.
     pub(crate) async fn sso_second_factor_step(
         &self,
         user: &temps_entities::users::Model,
@@ -1382,9 +1403,23 @@ impl AuthService {
         Ok(SsoSecondFactor::NotRequired)
     }
 
+    /// Whether signing in with a password is refused to a user until they
+    /// have a second factor, rather than setting one up at that sign-in.
+    pub async fn password_sign_in_blocked(&self, user_id: i32) -> Result<bool, UserAuthError> {
+        if !self.requires_mfa_enrollment(user_id).await? {
+            return Ok(false);
+        }
+        let is_admin = holds_admin_role(self.db.as_ref(), user_id).await?;
+        Ok(!self
+            .get_settings()
+            .await?
+            .enrols_mfa_with_password(is_admin))
+    }
+
+    /// Whether the user has no second factor and needs one to sign in.
     pub async fn requires_mfa_enrollment(&self, user_id: i32) -> Result<bool, UserAuthError> {
         let settings = self.get_settings().await?;
-        if !settings.require_mfa_for_admins {
+        if !settings.require_mfa_for_admins && !settings.require_mfa_for_all_users {
             return Ok(false);
         }
 
@@ -1394,6 +1429,9 @@ impl AuthService {
             .ok_or(UserAuthError::UserNotFound)?;
         if user.mfa_enabled {
             return Ok(false);
+        }
+        if settings.require_mfa_for_all_users {
+            return Ok(true);
         }
 
         self.user_service()
@@ -1923,23 +1961,55 @@ async fn spend_challenge(
     ))
 }
 
-/// Whether `require_mfa_for_admins` keeps `user` from a session without a
-/// second factor: it is on, the user has none, and holds the admin role
-/// (the same rule as [`AuthService::requires_mfa_enrollment`]), read through
-/// `conn` so a caller holding the user's row lock sees the roles as of now.
-async fn admin_needs_second_factor_on<C: sea_orm::ConnectionTrait>(
+/// Whether the instance keeps `user` from a session without a second factor:
+/// they have none and need one (the same rule as
+/// [`AuthService::requires_mfa_enrollment`]), read through `conn` so a caller
+/// holding the user's row lock sees the roles as of now.
+async fn needs_second_factor_on<C: sea_orm::ConnectionTrait>(
     conn: &C,
     user: &temps_entities::users::Model,
 ) -> Result<bool, sea_orm::DbErr> {
-    if user.mfa_enabled || !get_settings_on(conn).await?.require_mfa_for_admins {
+    if user.mfa_enabled {
         return Ok(false);
     }
+    let settings = get_settings_on(conn).await?;
+    if !settings.require_mfa_for_admins {
+        return Ok(settings.require_mfa_for_all_users);
+    }
+    Ok(settings.requires_mfa(holds_admin_role(conn, user.id).await?))
+}
+
+/// Whether `require_mfa_for_all_users` is on. Reads that one value rather than
+/// the whole settings document: a console session without a second factor asks
+/// on every request.
+async fn mfa_required_for_everybody_on<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+) -> Result<bool, sea_orm::DbErr> {
+    #[derive(sea_orm::FromQueryResult)]
+    struct Rule {
+        required: bool,
+    }
+    Ok(Rule::find_by_statement(sea_orm::Statement::from_string(
+        conn.get_database_backend(),
+        "SELECT COALESCE(data::jsonb -> 'require_mfa_for_all_users' = 'true'::jsonb, false) \
+         AS required FROM settings WHERE id = 1",
+    ))
+    .one(conn)
+    .await?
+    .is_some_and(|rule| rule.required))
+}
+
+/// Whether the user holds the admin role, read through `conn`.
+async fn holds_admin_role<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
     let admin = temps_entities::user_roles::Entity::find()
         .join(
             JoinType::InnerJoin,
             temps_entities::user_roles::Relation::Role.def(),
         )
-        .filter(temps_entities::user_roles::Column::UserId.eq(user.id))
+        .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
         .filter(
             temps_entities::roles::Column::Name.eq(temps_entities::types::RoleType::Admin
                 .as_str()
