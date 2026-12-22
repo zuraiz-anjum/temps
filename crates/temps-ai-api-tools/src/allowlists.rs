@@ -1136,6 +1136,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_egress_records",
     "get_environment_egress_recording",
     "list_environment_egress_records",
+    // The same records grouped by destination, instance administrators only.
+    // Applying a proposal is withheld (see `EXCLUDED`).
+    "get_egress_proposal",
     "get_ingress_settings",
     "get_rule",
     "get_workload_mode",

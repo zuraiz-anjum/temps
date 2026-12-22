@@ -30,6 +30,7 @@ import {
   Skeleton,
 } from '@temps-sdk/ui'
 import { CreateRuleDialog } from '@/components/network-policy/CreateRuleDialog'
+import { EgressProposalCard } from '@/components/network-policy/EgressProposalCard'
 import { SubjectPolicyPanel } from '@/components/network-policy/SubjectPolicyPanel'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { ReadFailure } from '@/components/ui/read-failure'
@@ -473,6 +474,9 @@ export function NetworkPolicyPage() {
             subjectId={subject.id}
             canEdit={canEdit}
           />
+          {subject.kind === 'deployment' && canEdit ? (
+            <EgressProposalCard key={subject.id} environmentId={subject.id} />
+          ) : null}
         </div>
       ) : null}
       {!rulesQuery.isPending && rules.length === 0 ? (
