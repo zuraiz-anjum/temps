@@ -3032,10 +3032,16 @@ impl AppSettings {
     }
 
     /// Whether a password alone lets somebody without a second factor set one
-    /// up while signing in. Not for an administrator `require_mfa_for_admins`
-    /// covers: a stolen administrator password would then claim the factor.
+    /// up while signing in.
     pub fn enrols_mfa_with_password(&self, is_admin: bool) -> bool {
-        self.require_mfa_for_all_users && !(self.require_mfa_for_admins && is_admin)
+        self.require_mfa_for_all_users && !self.forbids_mfa_setup_with_password(is_admin)
+    }
+
+    /// Whether somebody may never set up a second factor on the strength of
+    /// a password alone: an administrator `require_mfa_for_admins` covers. A
+    /// stolen administrator password would otherwise claim the factor.
+    pub fn forbids_mfa_setup_with_password(&self, is_admin: bool) -> bool {
+        self.require_mfa_for_admins && is_admin
     }
 
     /// Convert settings to JSON value

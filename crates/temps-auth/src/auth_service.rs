@@ -649,11 +649,7 @@ impl AuthService {
         else {
             return Ok(EnrolmentChallenge::Missing);
         };
-        let from_sso = challenge
-            .mfa_pending_origin
-            .as_deref()
-            .is_some_and(|origin| origin.starts_with("oidc:"));
-        if !from_sso {
+        if !opened_by_sso(&challenge) {
             let is_admin = holds_admin_role(self.db.as_ref(), challenge.user_id).await?;
             if !get_settings_on(self.db.as_ref())
                 .await?
@@ -1851,6 +1847,26 @@ async fn spend_challenge(
         });
     }
 
+    // Confirming a first factor from a password challenge is checked against
+    // the rule as it is now, not as it was when the challenge was opened: it
+    // may have been turned on, or the user made an administrator, since.
+    if !user.mfa_enabled
+        && !opened_by_sso(&session)
+        && password_may_not_set_up_mfa_on(transaction, user_id)
+            .await
+            .map_err(|source| MfaChallengeError::Database {
+                operation: "check who may set up a second factor with a password",
+                user_id: Some(user_id),
+                source,
+            })?
+    {
+        warn!(
+            user_id,
+            "Refused to confirm a second factor set up with a password alone: administrators may not"
+        );
+        return Err(MfaChallengeError::InvalidOrExpiredSession);
+    }
+
     // Recovery codes stand in for an enrolled authenticator; they can
     // never confirm a first-time enrolment.
     let allow_recovery_codes = user.mfa_enabled;
@@ -1985,7 +2001,9 @@ async fn needs_second_factor_on<C: sea_orm::ConnectionTrait>(
 async fn mfa_required_for_everybody_on<C: sea_orm::ConnectionTrait>(
     conn: &C,
 ) -> Result<bool, sea_orm::DbErr> {
-    #[derive(sea_orm::FromQueryResult)]
+    use sea_orm::FromQueryResult;
+
+    #[derive(FromQueryResult)]
     struct Rule {
         required: bool,
     }
@@ -1997,6 +2015,26 @@ async fn mfa_required_for_everybody_on<C: sea_orm::ConnectionTrait>(
     .one(conn)
     .await?
     .is_some_and(|rule| rule.required))
+}
+
+/// Whether a pending challenge was opened by single sign-on, not a password.
+pub(crate) fn opened_by_sso(challenge: &temps_entities::sessions::Model) -> bool {
+    challenge
+        .mfa_pending_origin
+        .as_deref()
+        .is_some_and(|origin| origin.starts_with("oidc:"))
+}
+
+/// Whether the rule for administrators keeps the user from setting up a
+/// second factor with a password alone, read through `conn` so that a caller
+/// about to write one sees the rule and the roles as of now.
+pub(crate) async fn password_may_not_set_up_mfa_on<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
+    let settings = get_settings_on(conn).await?;
+    Ok(settings.require_mfa_for_admins
+        && settings.forbids_mfa_setup_with_password(holds_admin_role(conn, user_id).await?))
 }
 
 /// Whether the user holds the admin role, read through `conn`.
@@ -2558,8 +2596,10 @@ mod tests {
         .await
         .unwrap();
 
+        // Verified, so that only the lifetime depends on the settings: whether
+        // a second factor is required is never guessed (see below).
         let token = auth_service
-            .create_session(user.id)
+            .create_authenticated_session(user.id, None, SecondFactor::Verified)
             .await
             .expect("the failed settings read must not abort the sign-in transaction");
         let session = sessions::Entity::find()
@@ -2574,6 +2614,9 @@ mod tests {
             session.expires_at - issued_at,
             Duration::hours(i64::from(temps_config::SESSION_LIFETIME_HOURS_MIN))
         );
+
+        // Without a second factor the unreadable rule refuses the session.
+        assert!(auth_service.create_session(user.id).await.is_err());
     }
 
     #[tokio::test]
